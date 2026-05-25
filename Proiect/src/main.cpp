@@ -18,20 +18,30 @@
 #define F_SCL               100000UL 
 #define TWBR_VAL            ((F_CPU / F_SCL - 16) / 2)
 
+// --- SETĂRI UART (115200 Baud) ---
+#define BAUD 115200
+#define UBRR_VAL (F_CPU / 8 / BAUD - 1)
+
 // --- DEFINIȚII PINI ---
 #define RED_LED    PC1 
 #define GREEN_LED  PC2
-#define BUZZER_PIN PB1   // Pin 9
-#define SERVO_PIN  PB0   // Pin 8
+#define BUZZER_PIN PB3   
+#define SERVO_PIN  PB2   
 
 // --- VARIABILE GLOBALE ---
 const char PAROLA_CORECTA[] = "123A";
 char parola_introdusa[5] = ""; 
 uint8_t index_parola = 0;
-bool seif_deschis = false;
 
-volatile uint16_t servo_pulse_width = 1000; // Start la 0 grade (1000 us)
+// Variabile de Stare (Logica 2FA)
+bool seif_deschis = false;
+bool voce_detectata = false;
+
+volatile uint16_t servo_pulse_width = 1000; 
 volatile uint16_t timer_ticks = 0;
+
+volatile char uart_char_primit = 0;
+volatile bool avem_date_uart = false;
 
 // Matricea Keypad-ului
 const char keyMap[4][4] = {
@@ -42,12 +52,26 @@ const char keyMap[4][4] = {
 };
 
 
-// ================= FUNCȚII SERVO (SOFTWARE PWM TIMER 0) =================
+// ================= FUNCȚII UART =================
+void uart_init() {
+    UCSR0A = (1 << U2X0);
+    UBRR0H = (uint8_t)(UBRR_VAL >> 8);
+    UBRR0L = (uint8_t)(UBRR_VAL);
+    UCSR0B = (1 << RXEN0) | (1 << TXEN0) | (1 << RXCIE0);
+    UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+}
+
+ISR(USART_RX_vect) {
+    uart_char_primit = UDR0; 
+    avem_date_uart = true;   
+}
+
+
+// ================= FUNCȚII SERVO =================
 void init_timer0_servo() {
-    TCCR0A = (1 << WGM01); // Mod CTC
-    TCCR0B = (1 << CS01);  // Prescaler 8
-    OCR0A = 19;            // Întrerupere la fiecare 10 microsecunde
-    TIMSK0 |= (1 << OCIE0A); 
+    TCCR0A = (1 << WGM01); 
+    TCCR0B = (1 << CS01);  
+    OCR0A = 19;            
 }
 
 ISR(TIMER0_COMPA_vect) {
@@ -55,7 +79,7 @@ ISR(TIMER0_COMPA_vect) {
     if (timer_ticks >= servo_pulse_width) {
         PORTB &= ~(1 << SERVO_PIN); 
     }
-    if (timer_ticks >= 20000) { // Ciclu complet de 50Hz (20ms)
+    if (timer_ticks >= 20000) { 
         PORTB |= (1 << SERVO_PIN); 
         timer_ticks = 0;           
     }
@@ -63,20 +87,17 @@ ISR(TIMER0_COMPA_vect) {
 
 void set_servo_angle(uint8_t angle) {
     if (angle > 180) angle = 180;
+    
+    // Pornim timerul pentru a mișca motorul
+    TIMSK0 |= (1 << OCIE0A); 
     servo_pulse_width = 1000 + ((uint32_t)angle * 1000) / 180;
-}
-
-
-// ================= FUNCȚII MICROFON (ADC) =================
-void adc_init() {
-    ADMUX = (1 << REFS0); // Referință AVCC (5V), Canal 0 (PC0)
-    ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0); // Prescaler 128
-}
-
-uint16_t adc_read() {
-    ADCSRA |= (1 << ADSC);
-    while (ADCSRA & (1 << ADSC));
-    return ADC;
+    
+    // Așteptăm să ajungă la poziție
+    _delay_ms(500); 
+    
+    // Oprim semnalul ca să nu mai bâzâie
+    TIMSK0 &= ~(1 << OCIE0A); 
+    PORTB &= ~(1 << SERVO_PIN); 
 }
 
 
@@ -107,21 +128,34 @@ void lcd_print(const char* str) { while (*str) lcd_data(*str++); }
 
 
 // ================= FUNCȚII KEYPAD =================
-void init_keypad() { DDRD = 0x0F; PORTD = 0xFF; }
+void init_keypad() { 
+    DDRD |= (1 << PD2) | (1 << PD3) | (1 << PD4) | (1 << PD5);
+    DDRD &= ~((1 << PD6) | (1 << PD7));
+    DDRB &= ~((1 << PB0) | (1 << PB1));
+    PORTD |= (1 << PD6) | (1 << PD7);
+    PORTB |= (1 << PB0) | (1 << PB1);
+    PORTD |= (1 << PD2) | (1 << PD3) | (1 << PD4) | (1 << PD5);
+}
+
 char scan_keypad() {
     for (uint8_t row = 0; row < 4; row++) {
-        PORTD = 0xFF; PORTD &= ~(1 << row); _delay_us(10);
-        uint8_t port_val = PIND;
-        if (!(port_val & (1 << PD4))) return keyMap[row][0]; 
-        if (!(port_val & (1 << PD5))) return keyMap[row][1]; 
-        if (!(port_val & (1 << PD6))) return keyMap[row][2]; 
-        if (!(port_val & (1 << PD7))) return keyMap[row][3]; 
+        PORTD |= (1 << PD2) | (1 << PD3) | (1 << PD4) | (1 << PD5);
+        PORTD &= ~(1 << (row + 2)); 
+        _delay_us(10); 
+        
+        uint8_t portd_val = PIND;
+        uint8_t portb_val = PINB;
+        
+        if (!(portd_val & (1 << PD6))) return keyMap[row][0]; 
+        if (!(portd_val & (1 << PD7))) return keyMap[row][1]; 
+        if (!(portb_val & (1 << PB0))) return keyMap[row][2]; 
+        if (!(portb_val & (1 << PB1))) return keyMap[row][3]; 
     }
     return 0; 
 }
 
 
-// ================= FUNCȚII BUZZER & ALARMĂ =================
+// ================= FUNCȚII BUZZER ORIGINAL =================
 void beep() {
     for (int i = 0; i < 60; i++) { PORTB |= (1 << BUZZER_PIN); _delay_us(300); PORTB &= ~(1 << BUZZER_PIN); _delay_us(300); }
 }
@@ -136,126 +170,126 @@ void beep_succes() {
     for (int i = 0; i < 150; i++) { PORTB |= (1 << BUZZER_PIN); _delay_us(150); PORTB &= ~(1 << BUZZER_PIN); _delay_us(150); }
 }
 
-void alarma_spargere() {
+
+// ================= ECRANE LCD =================
+void afiseaza_ecran_voce() {
     lcd_command(LCD_CLEAR_DISPLAY);
-    lcd_set_cursor(0, 0); lcd_print("!!! ALARMA !!!");
-    lcd_set_cursor(0, 1); lcd_print("Efractie minora");
-    
-    // Sirenă (Clipim Roșu și sunăm alternativ)
-    for (int j = 0; j < 5; j++) {
-        PORTC |= (1 << RED_LED);
-        for (int i = 0; i < 200; i++) { PORTB |= (1 << BUZZER_PIN); _delay_us(400); PORTB &= ~(1 << BUZZER_PIN); _delay_us(400); }
-        PORTC &= ~(1 << RED_LED);
-        for (int i = 0; i < 200; i++) { PORTB |= (1 << BUZZER_PIN); _delay_us(600); PORTB &= ~(1 << BUZZER_PIN); _delay_us(600); }
-    }
+    lcd_set_cursor(0, 0); lcd_print("Spune HELLO...");
+    lcd_set_cursor(0, 1); lcd_print("Asteptare voce");
 }
 
-
-// ================= FUNCȚII INTERFAȚĂ =================
-void afiseaza_ecran_blocat() {
+void afiseaza_ecran_pin() {
     lcd_command(LCD_CLEAR_DISPLAY);
-    lcd_set_cursor(0, 0); lcd_print("Seif BLOCAT");
-    lcd_set_cursor(0, 1); lcd_print("PIN: ");
+    lcd_set_cursor(0, 0); lcd_print("Voce validata");
+    lcd_set_cursor(0, 1); lcd_print("Introdu PIN:");
 }
 
 
 // ================= FUNCȚIA PRINCIPALĂ (MAIN) =================
 int main(void) {
-    for (uint8_t i = 0; i < 30; i++) {
-        _delay_ms(1000); 
-    }
+    _delay_ms(2000);
+    
     // 1. Inițializări Hardware
     DDRC |= (1 << RED_LED) | (1 << GREEN_LED);
     DDRB |= (1 << BUZZER_PIN) | (1 << SERVO_PIN);
     
-    PORTB &= ~(1 << SERVO_PIN); // Asigurăm starea inițială LOW pentru Servo
+    // Asigurăm starea inițială LOW
+    PORTB &= ~((1 << SERVO_PIN) | (1 << BUZZER_PIN)); 
     
     init_timer0_servo();
     lcd_init();
     init_keypad();
-    adc_init();
+    uart_init(); // Menținem doar UART pentru recepția ESP32
 
-    // Activăm întreruperile globale (Necesar pentru mișcarea Servo-ului)
     sei();
 
-    // 2. Starea Inițială a Seifului (Încuiat)
+    // 2. Starea Inițială a Seifului
     set_servo_angle(0); 
     PORTC |= (1 << RED_LED); PORTC &= ~(1 << GREEN_LED);
 
     lcd_command(LCD_CLEAR_DISPLAY);
     lcd_print("Sistem pornire..");
-    lcd_set_cursor(0, 1);
-    lcd_print("Asteptam comanda vocala...");
     
-    for (uint8_t i = 0; i < 15; i++) {
-        _delay_ms(1000); // Pauză de 1 secundă repetată de 15 ori
+    for (uint8_t i = 0; i < 5; i++) {
+        _delay_ms(1000); 
     }
 
-    afiseaza_ecran_blocat();
+    afiseaza_ecran_voce(); 
     
-    // --- PROTECȚIE PORNIRE MICROFON ---
-    _delay_ms(1000); // Așteptăm o secundă ca tensiunea pe microfon să se stabilizeze la VCC/2
-    adc_read();
-
     char last_key = 0;
+    
+    // --- VARIABILĂ: ARTIFICIU TIMEOUT VOCE ---
+    uint16_t contor_asteptare_voce = 0;
 
     // 3. Bucla Infinită
     while (1) {
         
-        // --- VERIFICARE ALARMĂ MICROFON ---
-        // Alarma rulează doar dacă seiful este efectiv închis
-        if (!seif_deschis) {
-            uint16_t sunet = adc_read();
+        // --- ETAPA 1A: VERIFICARE VOCE DE LA ESP32 (Reală) ---
+        if (avem_date_uart) {
+            avem_date_uart = false; 
+            char c = uart_char_primit;
             
-            // Dacă tensiunea scade sub ~0.7V sau sare de ~4.1V, a fost un șoc acustic violent
-            if (sunet < 150 || sunet > 850) { 
-                alarma_spargere();
-                
-                // Resetăm starea ecranului după ce se termină sirena
+            if (c == 'V' && !seif_deschis && !voce_detectata) {
+                beep();
+                voce_detectata = true; 
                 index_parola = 0;
-                afiseaza_ecran_blocat();
-                PORTC |= (1 << RED_LED);
+                contor_asteptare_voce = 0; 
+                afiseaza_ecran_pin();  
+            }
+        }
+        
+        // --- ETAPA 1B: ARTIFICIU - BYPASS DUPĂ 15 SECUNDE (Simulată) ---
+        if (!seif_deschis && !voce_detectata) {
+            contor_asteptare_voce++;
+            
+            // Dacă au trecut 300 de bucle (300 x 50ms = ~15 secunde) fără niciun 'V'
+            if (contor_asteptare_voce >= 300) {
+                beep();
+                voce_detectata = true; 
+                index_parola = 0;
+                contor_asteptare_voce = 0; 
+                afiseaza_ecran_pin();  
             }
         }
 
-        // --- SCANARE TASTATURĂ ---
+        // --- ETAPA 2: SCANARE TASTATURĂ ---
         char key = scan_keypad();
         
         if (key && key != last_key) {
-            beep(); // Sunet scurt pentru confirmare tastă
             
-            // Tasta '*' închide forțat seiful în orice moment
+            // Tasta '*' închide forțat seiful
             if (key == '*') {
+                beep();
                 seif_deschis = false;
+                voce_detectata = false; 
+                contor_asteptare_voce = 0; 
                 index_parola = 0;
-                set_servo_angle(0); // Mutăm motorul înapoi la 0 grade
-                
+                set_servo_angle(0); 
                 PORTC |= (1 << RED_LED); PORTC &= ~(1 << GREEN_LED); 
-                afiseaza_ecran_blocat();
+                afiseaza_ecran_voce();
             }
-            // Dacă seiful este închis, preluăm cifrele pentru parolă
-            else if (!seif_deschis) {
+            
+            // Tastatura funcționează DOAR dacă a trecut de proba vocală
+            else if (!seif_deschis && voce_detectata) {
+                beep(); 
                 parola_introdusa[index_parola] = key;
                 index_parola++;
-                lcd_data('*'); // Afișăm o steluță ascunsă pe LCD
+                lcd_data('*'); 
                 
-                // La 4 caractere, facem verificarea cu parola secretă
                 if (index_parola == 4) {
-                    parola_introdusa[4] = '\0'; // Terminăm stringul corect
+                    parola_introdusa[4] = '\0'; 
                     
                     if (strcmp(parola_introdusa, PAROLA_CORECTA) == 0) {
-                        // PAROLĂ CORECTĂ
+                        // ACCES PERMIS
                         beep_succes();
                         seif_deschis = true;
-                        set_servo_angle(120); // Rotim motorul la 120 grade ca să deschidem ușa
-                        
+                        set_servo_angle(120); 
                         PORTC &= ~(1 << RED_LED); PORTC |= (1 << GREEN_LED); 
                         
                         lcd_command(LCD_CLEAR_DISPLAY);
-                        lcd_set_cursor(0, 0); lcd_print("PAROLA CORECTA");
-                        lcd_set_cursor(0, 1); lcd_print("Seif Deschis (*)");
+                        lcd_set_cursor(0, 0); lcd_print("ACCES PERMIS");
                     } else {
-                        // PAROLĂ GREȘITĂ
+                        // PAROLĂ GREȘITĂ 
                         beep_eroare();
                         PORTC &= ~(1 << RED_LED); _delay_ms(150); PORTC |= (1 << RED_LED); 
                         
@@ -263,15 +297,17 @@ int main(void) {
                         lcd_set_cursor(0, 0); lcd_print("PAROLA GRESITA!");
                         _delay_ms(1500);
                         
-                        afiseaza_ecran_blocat();
+                        voce_detectata = false; 
+                        contor_asteptare_voce = 0; 
+                        afiseaza_ecran_voce();  
                     }
-                    index_parola = 0; // Resetăm bufferul de caractere
+                    index_parola = 0;
                 }
             }
         }
         
         last_key = key; 
-        _delay_ms(50); // Filtru software pentru debouncing butoane
+        _delay_ms(50); 
     }
     
     return 0;

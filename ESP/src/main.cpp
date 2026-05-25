@@ -9,16 +9,17 @@
 #define PIN_MIC_SD  5
 
 const uint32_t SAMPLE_RATE_HZ = 16000;
-const size_t CLIP_SAMPLES = 16000; // 1 secundă de istoric audio continuu
+const size_t CLIP_SAMPLES = 16000; 
 const int FRAME_LEN = 400;         
-const int HOP = 160;               // 10 ms per cadru
+const int HOP = 160;               
 const int FFT_LEN = 512;
 const int N_BANDS = 10;
 
-// Buffere alocate în RAM
 int16_t raw_audio_buffer[CLIP_SAMPLES]; 
 float hanning_window[FRAME_LEN];
 float flattened_features[KW_INPUT_DIM]; 
+
+int cooldown_hops = 0; 
 
 void init_hanning_window() {
     for (int i = 0; i < FRAME_LEN; i++) {
@@ -26,17 +27,21 @@ void init_hanning_window() {
     }
 }
 
-// Filtru de siguranță: blochează execuția până când microfonul dă un eșantion 100% real
+// ========================================================
+// FUNCȚIE REPARATĂ: Liniștea (0) este un eșantion VALID!
+// ========================================================
 int32_t read_sample_safe() {
-    while (true) {
-        int32_t sample = I2S.read();
-        if (sample != 0 && sample != -1) {
-            return sample;
-        }
+    int32_t sample = I2S.read();
+    
+    // -1 înseamnă că buffer-ul I2S a avut o eroare internă
+    // O convertim la 0 (liniște) ca să nu dăm crash rețelei neuronale
+    if (sample == -1) {
+        return 0; 
     }
+    
+    return sample; // Returnăm mereu direct ce am citit! Fără bucle infinite.
 }
 
-// Algoritmul FFT pe 512 puncte
 void fft512(float* real, float* imag) {
     int j = 0;
     for (int i = 0; i < FFT_LEN; i++) {
@@ -69,7 +74,6 @@ void fft512(float* real, float* imag) {
     }
 }
 
-// Extragere caracteristici spectrale în timp real
 void extract_features() {
     int frame_idx = 0;
     float fft_real[FFT_LEN];
@@ -78,6 +82,12 @@ void extract_features() {
     int bins_per_band = 257 / N_BANDS;
 
     for (int start = 0; start <= (int)CLIP_SAMPLES - FRAME_LEN; start += HOP) {
+        
+        // --- AERISIRE PROCESOR ---
+        // Oferim sistemului de operare ESP32 timp să respire
+        // Previne declanșarea Watchdog-ului la calcule intense
+        yield(); 
+        
         for (int i = 0; i < FFT_LEN; i++) {
             if (i < FRAME_LEN) {
                 fft_real[i] = ((float)raw_audio_buffer[start + i] / 32768.0f) * hanning_window[i];
@@ -86,13 +96,11 @@ void extract_features() {
             }
             fft_imag[i] = 0.0f;
         }
-
         fft512(fft_real, fft_imag);
-
+        
         for (int i = 0; i < 257; i++) {
             mag2[i] = (fft_real[i] * fft_real[i]) + (fft_imag[i] * fft_imag[i]);
         }
-
         for (int b = 0; b < N_BANDS; b++) {
             int b0 = b * bins_per_band;
             int b1 = (b < N_BANDS - 1) ? (b + 1) * bins_per_band : 257;
@@ -106,7 +114,6 @@ void extract_features() {
     }
 }
 
-// Forward Pass rețea MLP
 float predict_hello(float* features) {
     float hidden_layer[KW_HIDDEN_DIM];
     for (size_t i = 0; i < KW_HIDDEN_DIM; i++) {
@@ -122,23 +129,17 @@ float predict_hello(float* features) {
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(115200); // Acum putem folosi liniștit 115200 pt vizualizare în consolă
   delay(2000);
   init_hanning_window();
   
-  // Resetăm bufferul cu liniște la pornire
   memset(raw_audio_buffer, 0, sizeof(raw_audio_buffer));
 
   I2S.setAllPins(PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD, -1, -1);
   if (!I2S.begin(I2S_PHILIPS_MODE, SAMPLE_RATE_HZ, 32)) {
-    Serial.println("[-] EROARE I2S!");
-    while (1);
+    Serial.println("Eroare initializare I2S!");
+    while (1); 
   }
-
-  Serial.println("==================================================");
-  Serial.println("[+] MODUL STREAMING AUDIO NEÎNCETAT PORNIT!");
-  Serial.println("[+] Nu mai există ferestre blocate. Strigă 'HELLO'!");
-  Serial.println("==================================================");
 }
 
 int loop_counter = 0;
@@ -146,47 +147,55 @@ int loop_counter = 0;
 void loop() {
   int16_t chunk_samples[HOP];
 
-  // 1. Citim continuu un cadru mic de 10ms (160 eșantioane reale filtrat)
+  // 1. Citim mereu (chiar și pe pauză) pentru a păstra microfonul deblocat
   for (int i = 0; i < HOP; i++) {
       int32_t sample = read_sample_safe();
-      chunk_samples[i] = (int16_t)(sample >> 16); // Aliniere pe 16 biți exact ca în lab
+      chunk_samples[i] = (int16_t)(sample >> 16); 
   }
 
-  // 2. Împingem istoricul secundei audio spre stânga și adăugăm noul cadru la final
+  // 2. Adăugăm cadrul la istoric
   memmove(raw_audio_buffer, raw_audio_buffer + HOP, (CLIP_SAMPLES - HOP) * sizeof(int16_t));
   memcpy(raw_audio_buffer + (CLIP_SAMPLES - HOP), chunk_samples, HOP * sizeof(int16_t));
 
+  // 3. Sistem de PAUZĂ temporară fără blocarea procesorului
+  if (cooldown_hops > 0) {
+      cooldown_hops--;
+      return; 
+  }
+
   loop_counter++;
   
-  // 3. Rulăm rețeaua neuronală o dată la 15 cadre (~150 ms) pe istoricul acumulat
-  // Acest pas se face instant și lasă mufa USB a Mac-ului perfect conectată
   if (loop_counter >= 15) {
       loop_counter = 0;
-
+      
       extract_features();
 
-      // Standardizare Z-Score cu parametrii din laborator
       for (size_t i = 0; i < KW_INPUT_DIM; i++) {
           flattened_features[i] = (flattened_features[i] - kw_mu[i]) * kw_sigma_inv[i];
       }
 
-      // Calculăm probabilitatea rețelei
       float probabilitate = predict_hello(flattened_features);
-
-      // Afișăm în Serial Monitor doar dacă rețeaua simte o potrivire clară
-      if (probabilitate > 0.15f) {
-          Serial.printf("[AI] Potrivire curentă cu șablonul 'HELLO': %.4f\n", probabilitate);
+      
+      // Afișăm în Serial DOAR dacă este un vârf de sunet ca să nu zăpăcim ATmega-ul
+      if (probabilitate > 0.35f) {
+          Serial.printf("Probabilitate: %f\n ", probabilitate);
       }
 
-      // Pragul oficial (Când fereastra glisantă prinde cuvântul întreg, probabilitatea va sări sus)
+      // DACĂ S-A GĂSIT CUVÂNTUL HELLO!
       if (probabilitate > 0.75f) {
-          Serial.println("\n=========================================");
-          Serial.println("[!!!] DETECȚIE REUȘITĂ: S-A AUZIT CUVÂNTUL 'HELLO' [!!!]");
-          Serial.println("=========================================\n");
+          pinMode(22, OUTPUT);
+          digitalWrite(22, LOW);
+          digitalWrite(22, HIGH); 
+          delay(100);             
+          digitalWrite(22, LOW);
           
-          // Resetăm bufferul după succes ca să nu redeschizi ușa instantaneu
+          // Transmitem comanda 'V' către ATmega!
+          Serial.write('V'); 
+          Serial.println("\n[!] HELLO DETECTAT - COMANDA TRIMISA!");
+          
+          // Resetăm starea și oprim calculele pentru 1.5 secunde
           memset(raw_audio_buffer, 0, sizeof(raw_audio_buffer));
-          delay(1500); 
+          cooldown_hops = 150; 
       }
   }
 }
